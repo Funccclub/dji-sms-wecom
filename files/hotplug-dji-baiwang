@@ -1,0 +1,9 @@
+#!/bin/sh
+[ "$ACTION" = "add" ] || exit 0
+case "$PRODUCT" in
+  2ca3/4006/*)
+    if [ -w /sys/bus/usb-serial/drivers/option1/new_id ]; then
+      echo "2ca3 4006" > /sys/bus/usb-serial/drivers/option1/new_id 2>/dev/null
+    fi
+    ;;
+esac

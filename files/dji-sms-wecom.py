@@ -25,6 +25,14 @@ MODEM_SMS_LIMIT = 15
 HISTORY_PAGE_SIZE = 25
 MAX_ROW_ID = 2**63 - 1
 OUTBOX = '/tmp/dji-sms-wecom-outbox'
+DJI_USB_VID = '2ca3'
+DJI_USB_PID = '4006'
+DJI_AT_IFACE = '02'
+USB_DEVICES_DIR = '/sys/bus/usb/devices'
+OPTION_NEW_ID = '/sys/bus/usb-serial/drivers/option1/new_id'
+ALERT_AFTER_SECONDS = 300
+ERROR_LOG_INTERVAL = 1800
+_token_cache = {'corp_id': None, 'corp_secret': None, 'token': None, 'expires_at': 0.0}
 GSM = '@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ\x1bÆæßÉ !"#¤%&\'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà'
 EXT = {10:'\f', 20:'^', 40:'{', 41:'}', 47:'\\', 60:'[', 61:'~', 62:']', 64:'|', 101:'€'}
 
@@ -80,12 +88,96 @@ def decode_pdu(hextext):
         raise ValueError('binary or unsupported SMS alphabet')
     return dict(sender=sender, timestamp=timestamp, text=text, ref=ref, total=total, part=part)
 
+def _read_sysfs(path):
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            return f.read().strip()
+    except OSError:
+        return ''
+
+
+def _find_dji_usb_devices(usb_root=USB_DEVICES_DIR):
+    devices = []
+    if not os.path.isdir(usb_root):
+        return devices
+    for name in sorted(os.listdir(usb_root)):
+        dev_dir = os.path.join(usb_root, name)
+        if not os.path.isdir(dev_dir):
+            continue
+        if (_read_sysfs(os.path.join(dev_dir, 'idVendor')).lower() == DJI_USB_VID and
+                _read_sysfs(os.path.join(dev_dir, 'idProduct')).lower() == DJI_USB_PID):
+            devices.append((name, dev_dir))
+    return devices
+
+
+def _find_at_tty_for_device(dev_name, dev_dir):
+    if not os.path.isdir(dev_dir):
+        return None
+    for entry in sorted(os.listdir(dev_dir)):
+        if_dir = os.path.join(dev_dir, entry)
+        if not os.path.isdir(if_dir):
+            continue
+        if _read_sysfs(os.path.join(if_dir, 'bInterfaceNumber')).lower() != DJI_AT_IFACE:
+            continue
+        for sub in sorted(os.listdir(if_dir)):
+            if sub.startswith('ttyUSB'):
+                return '/dev/' + sub
+        tty_dir = os.path.join(if_dir, 'tty')
+        if os.path.isdir(tty_dir):
+            for sub in sorted(os.listdir(tty_dir)):
+                if sub.startswith('ttyUSB'):
+                    return '/dev/' + sub
+    return None
+
+
+def discover_dji_at_port(usb_root=USB_DEVICES_DIR, new_id_path=OPTION_NEW_ID, wait_seconds=3.0, exists_fn=os.path.exists):
+    devices = _find_dji_usb_devices(usb_root)
+    if not devices:
+        return None
+    for dev_name, dev_dir in devices:
+        port = _find_at_tty_for_device(dev_name, dev_dir)
+        if port and exists_fn(port):
+            return port
+    if os.path.exists(new_id_path):
+        try:
+            with open(new_id_path, 'w', encoding='ascii') as f:
+                f.write('%s %s\n' % (DJI_USB_VID, DJI_USB_PID))
+        except OSError:
+            pass
+        deadline = time.monotonic() + wait_seconds
+        while time.monotonic() < deadline:
+            for dev_name, dev_dir in _find_dji_usb_devices(usb_root):
+                port = _find_at_tty_for_device(dev_name, dev_dir)
+                if port and exists_fn(port):
+                    print('Auto-bound DJI modem driver, detected AT port:', port, flush=True)
+                    return port
+            time.sleep(0.2)
+    return None
+
+
+def resolve_port(configured_port):
+    if configured_port == 'auto':
+        port = discover_dji_at_port()
+        if port:
+            return port
+        raise FileNotFoundError('DJI modem AT port not found (auto)')
+    if configured_port and os.path.exists(configured_port):
+        return configured_port
+    fallback = discover_dji_at_port()
+    if fallback:
+        if fallback != configured_port:
+            print('Configured port %s unavailable, using auto-detected %s' % (configured_port, fallback), flush=True)
+        return fallback
+    raise FileNotFoundError("No such file or directory: '%s'" % configured_port)
+
+
 class Modem:
     def __enter__(self):
         self.lock = open('/var/lock/dji-sms-wecom.lock', 'a')
         fcntl.flock(self.lock, fcntl.LOCK_EX)
         try:
-            self.fd = os.open(cfg['port'], os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+            self.port = resolve_port(cfg['port'])
+            self.fd = os.open(self.port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
             try:
                 self.old = termios.tcgetattr(self.fd)
                 tty.setraw(self.fd)
@@ -100,7 +192,10 @@ class Modem:
         return self
     def __exit__(self, *args):
         try:
-            termios.tcsetattr(self.fd, termios.TCSANOW, self.old)
+            try:
+                termios.tcsetattr(self.fd, termios.TCSANOW, self.old)
+            except OSError:
+                pass
         finally:
             os.close(self.fd)
             self.lock.close()
@@ -111,7 +206,10 @@ class Modem:
         while time.monotonic() < deadline:
             ready, _, _ = select.select([self.fd], [], [], max(0, deadline-time.monotonic()))
             if ready:
-                data += os.read(self.fd, 65536)
+                chunk = os.read(self.fd, 65536)
+                if not chunk:
+                    raise OSError('Modem disconnected (EOF)')
+                data += chunk
                 if b'\r\nOK\r\n' in data: return data.decode('ascii', 'replace')
                 if b'\r\nERROR\r\n' in data or b'+CMS ERROR:' in data: raise RuntimeError('AT command rejected: '+command)
         raise TimeoutError('AT command timed out: '+command)
@@ -175,23 +273,54 @@ class Modem:
         while time.monotonic() < deadline:
             ready, _, _ = select.select([self.fd], [], [], max(0, deadline - time.monotonic()))
             if ready:
-                data += os.read(self.fd, 4096)
+                chunk = os.read(self.fd, 4096)
+                if not chunk:
+                    raise OSError('Modem disconnected (EOF)')
+                data += chunk
                 if any(end in data for end in endings):
                     return data
                 if b'\r\nERROR\r\n' in data or b'+CMS ERROR:' in data or b'+CME ERROR:' in data:
                     raise RuntimeError('模块拒绝发送短信')
         raise TimeoutError('模块响应超时')
 
-def send(cfg, content):
-    params = urllib.parse.urlencode({'corpid':cfg['corp_id'], 'corpsecret':cfg['corp_secret']})
-    with urllib.request.urlopen('https://qyapi.weixin.qq.com/cgi-bin/gettoken?'+params, timeout=15) as r:
+def get_wecom_token(cfg, force_refresh=False):
+    now = time.monotonic()
+    if (not force_refresh and _token_cache['token'] and
+            _token_cache['corp_id'] == cfg['corp_id'] and
+            _token_cache['corp_secret'] == cfg['corp_secret'] and
+            now < _token_cache['expires_at']):
+        return _token_cache['token']
+    params = urllib.parse.urlencode({'corpid': cfg['corp_id'], 'corpsecret': cfg['corp_secret']})
+    with urllib.request.urlopen('https://qyapi.weixin.qq.com/cgi-bin/gettoken?' + params, timeout=15) as r:
         token = json.load(r)
-    if token.get('errcode') != 0: raise RuntimeError('WeCom gettoken error %s' % token.get('errcode'))
-    body = json.dumps({'touser':cfg['to_user'], 'msgtype':'text', 'agentid':int(cfg['agent_id']), 'text':{'content':content}, 'safe':0}, ensure_ascii=False).encode()
-    req = urllib.request.Request('https://qyapi.weixin.qq.com/cgi-bin/message/send?'+urllib.parse.urlencode({'access_token':token['access_token']}), data=body, headers={'Content-Type':'application/json'})
-    with urllib.request.urlopen(req, timeout=15) as r: result = json.load(r)
-    if result.get('errcode') != 0 or result.get('invaliduser'):
-        raise RuntimeError('WeCom send rejected: %s' % result.get('errcode'))
+    if token.get('errcode') != 0:
+        raise RuntimeError('WeCom gettoken error %s' % token.get('errcode'))
+    expires_in = int(token.get('expires_in', 7200))
+    _token_cache.update({
+        'corp_id': cfg['corp_id'],
+        'corp_secret': cfg['corp_secret'],
+        'token': token['access_token'],
+        'expires_at': now + max(60, expires_in - 120),
+    })
+    return token['access_token']
+
+
+def send(cfg, content):
+    body = json.dumps({'touser': cfg['to_user'], 'msgtype': 'text', 'agentid': int(cfg['agent_id']),
+                       'text': {'content': content}, 'safe': 0}, ensure_ascii=False).encode()
+    for attempt in range(2):
+        access_token = get_wecom_token(cfg, force_refresh=(attempt > 0))
+        req = urllib.request.Request(
+            'https://qyapi.weixin.qq.com/cgi-bin/message/send?' + urllib.parse.urlencode({'access_token': access_token}),
+            data=body, headers={'Content-Type': 'application/json'})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            result = json.load(r)
+        if result.get('errcode') in (40001, 40014, 42001) and attempt == 0:
+            _token_cache['token'] = None
+            continue
+        if result.get('errcode') != 0 or result.get('invaliduser'):
+            raise RuntimeError('WeCom send rejected: %s' % result.get('errcode'))
+        return
 
 def poll(db, cfg):
     now = int(time.time())
@@ -203,7 +332,9 @@ def poll(db, cfg):
     if removed:
         print('Expired SMS records removed: %d' % removed, flush=True)
 
-    with Modem() as modem: messages = modem.list_sms()
+    with Modem() as modem:
+        active_port = getattr(modem, 'port', cfg.get('port'))
+        messages = modem.list_sms()
     baseline = db.execute("SELECT value FROM meta WHERE key='initialized'").fetchone() is None
     with db:
         for pdu in messages:
@@ -225,7 +356,7 @@ def poll(db, cfg):
         if baseline: db.execute("INSERT INTO meta VALUES ('initialized','1')")
     if baseline:
         print('Initial SMS baseline saved; existing messages will not be forwarded.', flush=True)
-        return
+        return active_port
     rows = db.execute('SELECT hash,sender,stamp,ref,total,part,body FROM sms WHERE done=0 ORDER BY rowid').fetchall()
     groups = {}
     for row in rows:
@@ -243,6 +374,7 @@ def poll(db, cfg):
             db.executemany("UPDATE sms SET done=1, delivery_status='sent' WHERE hash=?",
                            [(r[0],) for r in group])
         print('SMS forwarded (%d part(s))' % total, flush=True)
+    return active_port
 
 
 def cleanup_modem(db):
@@ -499,6 +631,53 @@ def outgoing_history(cursor):
     ], 'next_cursor': str(rows[HISTORY_PAGE_SIZE - 1][0]) if len(rows) > HISTORY_PAGE_SIZE else None}
 
 
+class HealthTracker:
+    def __init__(self, alert_after=ALERT_AFTER_SECONDS, log_interval=ERROR_LOG_INTERVAL, sender=None):
+        self.alert_after = alert_after
+        self.log_interval = log_interval
+        self.sender = sender or send
+        self.first_fail_at = None
+        self.last_error = None
+        self.last_log_at = 0.0
+        self.alert_sent = False
+
+    def record_failure(self, cfg, err_text, now=None):
+        now = time.monotonic() if now is None else now
+        if self.first_fail_at is None:
+            self.first_fail_at = now
+        if err_text != self.last_error or (now - self.last_log_at) >= self.log_interval:
+            print('Poll failed:', err_text, flush=True)
+            self.last_error = err_text
+            self.last_log_at = now
+        if self.alert_after > 0 and not self.alert_sent and (now - self.first_fail_at) >= self.alert_after:
+            mins = max(1, int((now - self.first_fail_at) // 60))
+            msg = '【大疆短信转发告警】\n模块连续异常已持续约 %d 分钟，当前无法读取短信。\n错误：%s' % (mins, err_text)
+            try:
+                self.sender(cfg, msg)
+                self.alert_sent = True
+                print('WeCom offline alert sent', flush=True)
+            except Exception as alert_err:
+                print('Alert send failed:', type(alert_err).__name__, str(alert_err).split('?')[0], flush=True)
+
+    def record_success(self, cfg, active_port, now=None):
+        now = time.monotonic() if now is None else now
+        if self.first_fail_at is not None:
+            downtime = int(now - self.first_fail_at)
+            print('Modem poll recovered on %s (downtime %ds)' % (active_port, downtime), flush=True)
+            if self.alert_sent:
+                mins = max(1, downtime // 60)
+                msg = '【大疆短信转发恢复】\n模块已恢复正常（当前串口：%s，异常持续约 %d 分钟）。' % (active_port, mins)
+                try:
+                    self.sender(cfg, msg)
+                    print('WeCom recovery notice sent', flush=True)
+                except Exception as alert_err:
+                    print('Recovery notice failed:', type(alert_err).__name__, str(alert_err).split('?')[0], flush=True)
+        self.first_fail_at = None
+        self.last_error = None
+        self.last_log_at = 0.0
+        self.alert_sent = False
+
+
 def main():
     global cfg
     os.umask(0o077)
@@ -507,11 +686,22 @@ def main():
         raise RuntimeError('Configure port and WeCom credentials before starting')
     db = sqlite3.connect(DB)
     init_db(db)
+    alert_after = int(cfg.get('alert_after_seconds', ALERT_AFTER_SECONDS))
+    health = HealthTracker(alert_after=alert_after)
     while True:
-        try: poll(db, cfg)
-        except Exception as e: print('Poll failed:', type(e).__name__, str(e).split('?')[0], flush=True)
-        try: cleanup_modem(db)
-        except Exception as e: print('Modem cleanup failed:', type(e).__name__, str(e).split('?')[0], flush=True)
+        poll_ok = False
+        try:
+            active_port = poll(db, cfg)
+            health.record_success(cfg, active_port)
+            poll_ok = True
+        except Exception as e:
+            err_text = '%s %s' % (type(e).__name__, str(e).split('?')[0])
+            health.record_failure(cfg, err_text)
+        if poll_ok:
+            try:
+                cleanup_modem(db)
+            except Exception as e:
+                print('Modem cleanup failed:', type(e).__name__, str(e).split('?')[0], flush=True)
         time.sleep(max(10, int(cfg.get('poll_seconds',30))))
 
 if __name__ == '__main__':

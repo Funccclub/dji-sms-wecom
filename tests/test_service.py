@@ -277,4 +277,108 @@ class TestSMS(unittest.TestCase):
             self.assertEqual(old[1], 'sent')
             self.assertEqual(unknown, (now + service.RETENTION_SECONDS, 'baseline'))
 
+    def test_discover_and_resolve_port(self):
+        with tempfile.TemporaryDirectory() as directory:
+            usb_root = pathlib.Path(directory) / 'usb'
+            dev = usb_root / '1-1.3'
+            iface2 = dev / '1-1.3_1.2'
+            (iface2 / 'ttyUSB7').mkdir(parents=True)
+            (dev / 'idVendor').write_text('2ca3\n', encoding='utf-8')
+            (dev / 'idProduct').write_text('4006\n', encoding='utf-8')
+            (iface2 / 'bInterfaceNumber').write_text('02\n', encoding='utf-8')
+
+            detected = service.discover_dji_at_port(
+                usb_root=str(usb_root),
+                new_id_path=str(pathlib.Path(directory) / 'missing_new_id'),
+                exists_fn=lambda p: p == '/dev/ttyUSB7',
+            )
+            self.assertEqual(detected, '/dev/ttyUSB7')
+
+            with patch.object(service, 'discover_dji_at_port', return_value='/dev/ttyUSB7'), \
+                 patch.object(service.os.path, 'exists', return_value=False):
+                self.assertEqual(service.resolve_port('auto'), '/dev/ttyUSB7')
+                self.assertEqual(service.resolve_port('/dev/ttyUSB2'), '/dev/ttyUSB7')
+
+    def test_discover_binds_option_driver_when_unbound(self):
+        with tempfile.TemporaryDirectory() as directory:
+            usb_root = pathlib.Path(directory) / 'usb'
+            dev = usb_root / '1-1.3'
+            iface2 = dev / '1-1.3_1.2'
+            iface2.mkdir(parents=True)
+            (dev / 'idVendor').write_text('2ca3\n', encoding='utf-8')
+            (dev / 'idProduct').write_text('4006\n', encoding='utf-8')
+            (iface2 / 'bInterfaceNumber').write_text('02\n', encoding='utf-8')
+            new_id = pathlib.Path(directory) / 'new_id'
+            new_id.write_text('', encoding='utf-8')
+
+            def fake_sleep(_):
+                (iface2 / 'ttyUSB2').mkdir(exist_ok=True)
+
+            with patch.object(service.time, 'sleep', side_effect=fake_sleep):
+                detected = service.discover_dji_at_port(
+                    usb_root=str(usb_root),
+                    new_id_path=str(new_id),
+                    wait_seconds=1.0,
+                    exists_fn=lambda p: p == '/dev/ttyUSB2',
+                )
+            self.assertEqual(detected, '/dev/ttyUSB2')
+            self.assertEqual(new_id.read_text(encoding='utf-8').strip(), '2ca3 4006')
+
+    def test_health_tracker_alert_and_recovery(self):
+        sent = []
+        tracker = service.HealthTracker(alert_after=300, log_interval=1800, sender=lambda c, m: sent.append(m))
+        tracker.record_failure({}, 'FileNotFoundError /dev/ttyUSB2', now=100.0)
+        tracker.record_failure({}, 'FileNotFoundError /dev/ttyUSB2', now=250.0)
+        self.assertEqual(sent, [])
+        tracker.record_failure({}, 'FileNotFoundError /dev/ttyUSB2', now=401.0)
+        self.assertEqual(len(sent), 1)
+        self.assertIn('告警', sent[0])
+        tracker.record_failure({}, 'FileNotFoundError /dev/ttyUSB2', now=700.0)
+        self.assertEqual(len(sent), 1)
+        tracker.record_success({}, '/dev/ttyUSB7', now=760.0)
+        self.assertEqual(len(sent), 2)
+        self.assertIn('恢复', sent[1])
+        self.assertIn('/dev/ttyUSB7', sent[1])
+        self.assertIsNone(tracker.first_fail_at)
+
+    def test_wecom_token_cache_and_refresh(self):
+        import io
+        service._token_cache.update({'corp_id': None, 'corp_secret': None, 'token': None, 'expires_at': 0.0})
+        cfg = {'corp_id': 'c1', 'corp_secret': 's1', 'agent_id': '100', 'to_user': 'u1'}
+        responses = [
+            {'errcode': 0, 'access_token': 'tok1', 'expires_in': 7200},
+            {'errcode': 0},
+            {'errcode': 42001},
+            {'errcode': 0, 'access_token': 'tok2', 'expires_in': 7200},
+            {'errcode': 0},
+        ]
+        urls = []
+
+        class FakeResp:
+            def __init__(self, payload):
+                self._buf = io.BytesIO(service.json.dumps(payload).encode())
+            def __enter__(self): return self._buf
+            def __exit__(self, *args): pass
+
+        def fake_urlopen(req, timeout=15):
+            urls.append(req.full_url if hasattr(req, 'full_url') else req)
+            return FakeResp(responses.pop(0))
+
+        with patch.object(service.urllib.request, 'urlopen', side_effect=fake_urlopen):
+            service.send(cfg, 'first')
+            service.send(cfg, 'second')
+        self.assertEqual(sum('gettoken' in u for u in urls), 2)
+        self.assertEqual(sum('message/send' in u for u in urls), 3)
+
+    def test_modem_eof_raises_disconnect(self):
+        modem = service.Modem()
+        modem.fd = 99
+        with patch.object(service.termios, 'tcflush', create=True), \
+             patch.object(service.termios, 'TCIFLUSH', 0, create=True), \
+             patch.object(service.os, 'write'), \
+             patch.object(service.select, 'select', return_value=([99], [], [])), \
+             patch.object(service.os, 'read', return_value=b''):
+            with self.assertRaises(OSError):
+                modem.at('AT')
+
 if __name__ == '__main__': unittest.main()

@@ -91,6 +91,12 @@ async function test() {
   assert.equal(writes.length, 1);
   assert.deepEqual(JSON.parse(writes[0][1]), config);
   assert.equal(commands.at(-1)[1][0], 'start');
+  const portInput = elements.find(x => x.tag === 'input' && x.value === '/dev/ttyUSB2');
+  portInput.value = 'auto';
+  button('保存并启动').attrs.click();
+  await settle();
+  assert.equal(writes.length, 2);
+  assert.equal(JSON.parse(writes[1][1]).port, 'auto');
   button('停止服务').attrs.click();
   await settle();
   assert.equal(commands.at(-1)[1][0], 'stop');

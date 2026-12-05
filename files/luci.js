@@ -35,10 +35,10 @@ return view.extend({
       'click': function() {
         var next = Object.assign({}, config);
         Object.keys(fields).forEach(function(k) { next[k] = fields[k].value.trim(); });
-        if (!/^\/dev\/[a-zA-Z0-9_./-]+$/.test(next.port) ||
+        if ((next.port !== 'auto' && !/^\/dev\/[a-zA-Z0-9_./-]+$/.test(next.port)) ||
             !next.corp_id || !next.corp_secret || !/^\d+$/.test(next.agent_id) || !next.to_user ||
             !/^\d+$/.test(next.poll_seconds) || Number(next.poll_seconds) < 10) {
-          notify('请填写全部字段：串口须以 /dev/ 开头，AgentId 和轮询间隔须为数字，间隔至少 10 秒。', true);
+          notify('请填写全部字段：串口须为 auto 或以 /dev/ 开头，AgentId 和轮询间隔须为数字，间隔至少 10 秒。', true);
           return;
         }
         next.poll_seconds = Number(next.poll_seconds);
@@ -254,7 +254,7 @@ return view.extend({
       E('h3', {}, ['转发设置']),
       E('p', {}, ['首次启动时，已有短信作为基线，后续新短信会转发到企业微信。']),
       E('div', {}, [
-        field('port', 'AT 串口', 'text', '/dev/ttyUSB2', '大疆模块的 AT 串口。'),
+        field('port', 'AT 串口', 'text', '/dev/ttyUSB2', '大疆模块的 AT 串口；填写 auto 可自动识别模块热插拔与串口漂移。'),
         field('poll_seconds', '轮询间隔（秒）', 'number', '30', '最短 10 秒。'),
         field('corp_id', '企业 ID', 'text', '', '企业微信管理后台的企业 ID。'),
         field('corp_secret', '应用 Secret', 'password', '', '自建应用的 Secret；保存在本机配置文件。'),
