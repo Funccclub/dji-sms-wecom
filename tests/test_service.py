@@ -1,7 +1,9 @@
 import importlib.util
 import hashlib
+import json
 import pathlib
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import types
@@ -12,6 +14,7 @@ from unittest.mock import patch
 
 if sys.platform == 'win32':
     sys.modules.setdefault('termios', types.ModuleType('termios'))
+    sys.modules['termios'].error = OSError
     sys.modules.setdefault('tty', types.ModuleType('tty'))
     sys.modules.setdefault('fcntl', types.ModuleType('fcntl'))
 
@@ -53,12 +56,19 @@ class TestSMS(unittest.TestCase):
             send.assert_not_called()
             FakeModem.messages = [old,p2,p1]
             send.side_effect = RuntimeError('network')
-            with self.assertRaises(RuntimeError): service.poll(self.db,{})
+            service.poll(self.db, {})
+            service.forward_pending(self.db, {})
+            send.assert_called_once()
             self.assertEqual(self.db.execute('SELECT count(*) FROM sms WHERE done=0').fetchone()[0], 2)
             send.side_effect = None
-            service.poll(self.db,{})
+            service.poll(self.db, {})
+            service.forward_pending(self.db, {})
+            send.assert_called_once()
+            with patch.object(service.time, 'time', return_value=service.time.time()+31):
+                service.forward_pending(self.db, {})
             self.assertIn('你好世界', send.call_args.args[1])
-            service.poll(self.db,{})
+            service.poll(self.db, {})
+            service.forward_pending(self.db, {})
             self.assertEqual(send.call_count, 2)
             self.assertEqual(self.db.execute("SELECT count(*) FROM sms WHERE delivery_status='sent'").fetchone()[0], 2)
 
@@ -242,20 +252,21 @@ class TestSMS(unittest.TestCase):
 
             clock.return_value = cutoff - 1
             list_sms.side_effect = OSError('modem offline')
-            with self.assertRaises(OSError):
+            with self.assertRaises(service.ModemReadError):
                 service.poll(self.db, {})
             self.assertEqual(self.db.execute('SELECT count(*) FROM sms').fetchone()[0], 2)
 
             clock.return_value = cutoff
-            with self.assertRaises(OSError):
+            with self.assertRaises(service.ModemReadError):
                 service.poll(self.db, {})
             self.assertEqual(self.db.execute('SELECT count(*) FROM sms').fetchone()[0], 0)
             self.assertEqual(self.db.execute('SELECT count(*) FROM expired_sms').fetchone()[0], 2)
 
             list_sms.side_effect = None
             list_sms.return_value = [expired, unknown_time, already_old, recent]
-            service.poll(self.db, {})
-            service.poll(self.db, {})
+            for _ in range(2):
+                service.poll(self.db, {})
+                service.forward_pending(self.db, {})
             send.assert_called_once()
             self.assertIn('新短信', send.call_args.args[1])
             self.assertEqual(self.db.execute('SELECT body,delivery_status FROM sms').fetchall(),
@@ -369,6 +380,122 @@ class TestSMS(unittest.TestCase):
             service.send(cfg, 'second')
         self.assertEqual(sum('gettoken' in u for u in urls), 2)
         self.assertEqual(sum('message/send' in u for u in urls), 3)
+
+    def test_failed_push_does_not_trigger_offline_or_block_other_messages(self):
+        health = service.HealthTracker(alert_after=1)
+        with patch.object(service, 'Modem') as modem, patch.object(service, 'send') as send, \
+             patch.object(service, 'cleanup_modem') as cleanup, \
+             patch.object(service.time, 'time', return_value=1000) as clock:
+            scan = modem.return_value.__enter__.return_value.list_sms
+            scan.return_value = []
+            service.run_cycle(self.db, {}, health)
+            scan.return_value = [deliver('first'), 'F', deliver('second')]
+            send.side_effect = [TimeoutError('network'), None, None]
+            service.run_cycle(self.db, {}, health)
+            self.assertIsNone(health.first_fail_at)
+            self.assertEqual(send.call_count, 2)
+            self.assertIn('second', send.call_args.args[1])
+            self.assertEqual(self.db.execute('SELECT attempts,next_at FROM delivery_retry').fetchone(), (1,1030))
+            service.init_db(self.db)
+            clock.return_value = 1029
+            service.run_cycle(self.db, {}, health)
+            self.assertEqual(send.call_count, 2)
+            clock.return_value = 1030
+            scan.side_effect = OSError('USB unplugged')
+            cleanup.reset_mock()
+            service.run_cycle(self.db, {}, health)
+            cleanup.assert_not_called()
+            self.assertIsNotNone(health.first_fail_at)
+            self.assertEqual(send.call_count, 3)
+            self.assertIn('first', send.call_args.args[1])
+            self.assertEqual(self.db.execute('SELECT count(*) FROM delivery_retry').fetchone()[0], 0)
+            self.assertEqual(self.db.execute('SELECT sum(done) FROM sms').fetchone()[0], 2)
+
+    def test_long_sms_reference_reused_in_different_windows(self):
+        with self.db:
+            for i, (stamp, part, text) in enumerate([
+                    ('62111202823023', 2, 'b'), ('62111212823023', 1, 'c'),
+                    ('62111202823023', 1, 'a'), ('62111212823023', 2, 'd')]):
+                self.db.execute('INSERT INTO sms VALUES (?, ?, ?, 7, 2, ?, ?, 0, NULL, 9999999999)',
+                                (str(i), '123', stamp, part, text))
+        with patch.object(service, 'send') as send:
+            service.forward_pending(self.db, {})
+            self.assertEqual([c.args[1].splitlines()[-1] for c in send.call_args_list], ['ab', 'cd'])
+
+    def test_backoff_ceiling_and_expiry(self):
+        with patch.object(service, 'Modem') as modem, patch.object(service, 'send', side_effect=OSError), \
+             patch.object(service.time, 'time', return_value=1000) as clock:
+            scan = modem.return_value.__enter__.return_value.list_sms
+            scan.return_value = []
+            service.poll(self.db, {})
+            scan.return_value = [deliver('offline')]
+            service.poll(self.db, {})
+            for delay in (30,60,120,240,480,960,1800,1800):
+                service.forward_pending(self.db, {})
+                clock.return_value += delay
+                self.assertEqual(self.db.execute('SELECT next_at FROM delivery_retry').fetchone()[0],
+                                 clock.return_value)
+            clock.return_value += service.RETENTION_SECONDS
+            service.poll(self.db, {})
+            self.assertEqual(self.db.execute('SELECT count(*) FROM delivery_retry').fetchone()[0], 0)
+
+    def test_config_defaults_and_rejection(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(service, 'CONFIG', str(pathlib.Path(directory) / 'config.json')):
+            path = pathlib.Path(service.CONFIG)
+            valid = dict(port='auto', corp_id='corp', corp_secret='test', agent_id='1', to_user='test')
+            path.write_text(json.dumps(valid))
+            self.assertEqual(service.load_config()['alert_after_seconds'], 300)
+            path.write_text(json.dumps(dict(valid,alert_after_seconds=0)))
+            self.assertEqual(service.load_config()['alert_after_seconds'], 0)
+            for bad in (dict(port='/dev/../etc/file'), dict(agent_id='0'), dict(corp_secret=''),
+                        dict(poll_seconds=9), dict(alert_after_seconds=-1)):
+                path.write_text(json.dumps({**valid, **bad}))
+                with self.assertRaises(ValueError):
+                    service.load_config()
+
+    def test_malformed_record_prevents_destructive_cleanup(self):
+        with patch.object(service, 'Modem') as modem:
+            device = modem.return_value.__enter__.return_value
+            device.list_sms_indexed.return_value = [(0,'F')] + [(i, deliver(str(i))) for i in range(1,17)]
+            service.cleanup_modem(self.db)
+            device.delete_sms.assert_not_called()
+
+    @unittest.skipIf(sys.platform == 'win32', 'POSIX init script')
+    def test_install_and_upgrade_start_policy(self):
+        subprocess.run(['sh', 'tests/test_init.sh'], check=True, cwd=pathlib.Path(__file__).parents[1])
+
+    def test_database_failure_does_not_count_as_modem_outage(self):
+        health = service.HealthTracker()
+        with patch.object(service, 'poll', side_effect=sqlite3.OperationalError('disk full')), \
+             patch.object(service, 'cleanup_modem') as cleanup:
+            with self.assertRaises(sqlite3.OperationalError):
+                service.run_cycle(self.db, {}, health)
+            cleanup.assert_not_called()
+            self.assertIsNone(health.first_fail_at)
+
+    def test_retry_survives_reopening_database(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(service.time, 'time', return_value=1000) as clock, \
+             patch.object(service, 'Modem') as modem, patch.object(service, 'send') as send:
+            path = pathlib.Path(directory) / 'state.db'
+            scan = modem.return_value.__enter__.return_value.list_sms
+            with closing(sqlite3.connect(path)) as first:
+                service.init_db(first)
+                scan.return_value = []
+                service.poll(first, {})
+                scan.return_value = [deliver('retry')]
+                service.poll(first, {})
+                send.side_effect = TimeoutError()
+                service.forward_pending(first, {})
+            with closing(sqlite3.connect(path)) as second:
+                service.init_db(second)
+                send.side_effect = None
+                service.forward_pending(second, {})
+                send.assert_called_once()
+                clock.return_value += 30
+                service.forward_pending(second, {})
+                service.forward_pending(second, {})
+                self.assertEqual(send.call_count, 2)
 
     def test_modem_eof_raises_disconnect(self):
         modem = service.Modem()

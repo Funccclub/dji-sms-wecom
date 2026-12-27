@@ -32,6 +32,9 @@ USB_DEVICES_DIR = '/sys/bus/usb/devices'
 OPTION_NEW_ID = '/sys/bus/usb-serial/drivers/option1/new_id'
 ALERT_AFTER_SECONDS = 300
 ERROR_LOG_INTERVAL = 1800
+MAX_PUSHES_PER_POLL = 8
+RETRY_CAP_SECONDS = 1800
+MULTIPART_WINDOW_SECONDS = 600
 _token_cache = {'corp_id': None, 'corp_secret': None, 'token': None, 'expires_at': 0.0}
 GSM = '@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ\x1bÆæßÉ !"#¤%&\'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà'
 EXT = {10:'\f', 20:'^', 40:'{', 41:'}', 47:'\\', 60:'[', 61:'~', 62:']', 64:'|', 101:'€'}
@@ -194,11 +197,13 @@ class Modem:
         try:
             try:
                 termios.tcsetattr(self.fd, termios.TCSANOW, self.old)
-            except OSError:
+            except (OSError, termios.error):
                 pass
         finally:
-            os.close(self.fd)
-            self.lock.close()
+            try:
+                os.close(self.fd)
+            finally:
+                self.lock.close()
     def at(self, command):
         termios.tcflush(self.fd, termios.TCIFLUSH)
         os.write(self.fd, (command+'\r').encode())
@@ -211,7 +216,7 @@ class Modem:
                     raise OSError('Modem disconnected (EOF)')
                 data += chunk
                 if b'\r\nOK\r\n' in data: return data.decode('ascii', 'replace')
-                if b'\r\nERROR\r\n' in data or b'+CMS ERROR:' in data: raise RuntimeError('AT command rejected: '+command)
+                if b'\r\nERROR\r\n' in data or b'+CMS ERROR:' in data or b'+CME ERROR:' in data: raise RuntimeError('AT command rejected: '+command)
         raise TimeoutError('AT command timed out: '+command)
     def list_sms_indexed(self):
         self.at('AT')
@@ -300,7 +305,7 @@ def get_wecom_token(cfg, force_refresh=False):
         'corp_id': cfg['corp_id'],
         'corp_secret': cfg['corp_secret'],
         'token': token['access_token'],
-        'expires_at': now + max(60, expires_in - 120),
+        'expires_at': now + max(0, expires_in - 120),
     })
     return token['access_token']
 
@@ -322,24 +327,33 @@ def send(cfg, content):
             raise RuntimeError('WeCom send rejected: %s' % result.get('errcode'))
         return
 
+class ModemReadError(Exception):
+    """Only errors from opening or querying the modem affect its health."""
+
+
 def poll(db, cfg):
     now = int(time.time())
     with db:
         db.execute('INSERT OR IGNORE INTO expired_sms (hash) SELECT hash FROM sms WHERE expires_at <= ?', (now,))
         removed = db.execute('DELETE FROM sms WHERE expires_at <= ?', (now,)).rowcount
+        if removed:
+            db.execute('DELETE FROM delivery_retry WHERE hash NOT IN (SELECT hash FROM sms)')
         db.execute("DELETE FROM outgoing_sms WHERE created_at <= ? AND status IN ('sent','failed')",
                    (now - RETENTION_SECONDS,))
     if removed:
         print('Expired SMS records removed: %d' % removed, flush=True)
 
-    with Modem() as modem:
-        active_port = getattr(modem, 'port', cfg.get('port'))
-        messages = modem.list_sms()
+    try:
+        with Modem() as modem:
+            active_port = getattr(modem, 'port', cfg.get('port'))
+            messages = modem.list_sms()
+    except (OSError, RuntimeError, termios.error) as exc:
+        raise ModemReadError(type(exc).__name__) from exc
     baseline = db.execute("SELECT value FROM meta WHERE key='initialized'").fetchone() is None
     with db:
         for pdu in messages:
-            h = hashlib.sha256(bytes.fromhex(pdu)).hexdigest()
             try:
+                h = hashlib.sha256(bytes.fromhex(pdu)).hexdigest()
                 m = decode_pdu(pdu)
             except (ValueError, IndexError, UnicodeError) as e:
                 print('Unsupported or invalid SMS, retained on modem:', type(e).__name__, flush=True)
@@ -356,25 +370,64 @@ def poll(db, cfg):
         if baseline: db.execute("INSERT INTO meta VALUES ('initialized','1')")
     if baseline:
         print('Initial SMS baseline saved; existing messages will not be forwarded.', flush=True)
-        return active_port
-    rows = db.execute('SELECT hash,sender,stamp,ref,total,part,body FROM sms WHERE done=0 ORDER BY rowid').fetchall()
-    groups = {}
-    for row in rows:
-        h, sender, stamp, ref, total, part, body = row
-        key = (sender, ref, total) if ref is not None else (h,)
-        groups.setdefault(key, []).append(row)
-    for group in groups.values():
-        total = group[0][4]
-        parts = {r[5]:r for r in group}
-        if len(group) != total or set(parts) != set(range(1,total+1)):
+    return active_port
+
+
+def pending_groups(db):
+    # A reference can be reused by the same sender within the retention period.
+    # Separate distant messages, but leave ambiguous duplicate parts untouched.
+    buckets = {}
+    for row in db.execute('SELECT hash,sender,stamp,ref,total,part,body FROM sms '
+                          'WHERE done=0 ORDER BY rowid'):
+        digest, sender, stamp, ref, total, part, body = row
+        key = (sender, ref, total) if ref is not None and total > 1 else (digest,)
+        groups = buckets.setdefault(key, [])
+        for group in reversed(groups):
+            if same_window(group[0][2], stamp):
+                group.append(row)
+                break
+        else:
+            groups.append([row])
+    for groups in buckets.values():
+        for group in groups:
+            total = group[0][4]
+            if len(group) == total and {r[5] for r in group} == set(range(1, total + 1)):
+                yield sorted(group, key=lambda r: r[5])
+
+
+def same_window(left, right):
+    a, b = parse_sms_time(left), parse_sms_time(right)
+    return abs((a - b).total_seconds()) <= MULTIPART_WINDOW_SECONDS if a and b else left == right
+
+
+def forward_pending(db, cfg):
+    """Retry complete messages independently, without holding a DB lock over HTTP."""
+    now = int(time.time())
+    retries = {key: (count, due) for key, count, due in
+               db.execute('SELECT hash,attempts,next_at FROM delivery_retry')}
+    due = []
+    for group in pending_groups(db):
+        attempts, next_at = retries.get(group[0][0], (0, now))
+        if next_at <= now:
+            due.append((next_at, attempts, group))
+    # Limit each batch. Overdue retries get a turn even with a steady stream of new SMS.
+    for _, attempts, group in sorted(due, key=lambda item: item[0])[:MAX_PUSHES_PER_POLL]:
+        key = group[0][0]
+        text = ''.join(r[6] for r in group)
+        try:
+            send(cfg, '短信来自：%s\n%s' % (group[0][1], text))
+        except Exception as exc:
+            delay = min(RETRY_CAP_SECONDS, 30 * 2 ** min(attempts, 6))
+            with db:
+                db.execute('INSERT OR REPLACE INTO delivery_retry VALUES (?, ?, ?)',
+                           (key, attempts + 1, int(time.time()) + delay))
+            print('WeCom delivery failed:', type(exc).__name__, 'retry in', delay, 's', flush=True)
             continue
-        text = ''.join(parts[i][6] for i in range(1,total+1))
-        send(cfg, '短信来自：%s\n%s' % (group[0][1],text))
         with db:
             db.executemany("UPDATE sms SET done=1, delivery_status='sent' WHERE hash=?",
                            [(r[0],) for r in group])
-        print('SMS forwarded (%d part(s))' % total, flush=True)
-    return active_port
+            db.execute('DELETE FROM delivery_retry WHERE hash=?', (key,))
+        print('SMS forwarded (%d part(s))' % len(group), flush=True)
 
 
 def cleanup_modem(db):
@@ -386,12 +439,13 @@ def cleanup_modem(db):
 
         entries = []
         for index, pdu in records:
-            digest = hashlib.sha256(bytes.fromhex(pdu)).hexdigest()
             try:
+                digest = hashlib.sha256(bytes.fromhex(pdu)).hexdigest()
                 message = decode_pdu(pdu)
                 timestamp = parse_sms_time(message['timestamp'])
             except (ValueError, IndexError, UnicodeError):
-                message, timestamp = None, None
+                # Never substitute a newer SMS for a malformed deletion candidate.
+                continue
             row = db.execute('SELECT expires_at FROM sms WHERE hash=?', (digest,)).fetchone()
             expired = db.execute('SELECT 1 FROM expired_sms WHERE hash=?', (digest,)).fetchone()
             if not timestamp and row and row[0]:
@@ -402,6 +456,8 @@ def cleanup_modem(db):
         # Unknown timestamps are protected. Older records beyond the newest 15 are
         # considered in chronological order, without replacing protected candidates
         # with newer messages.
+        if len(entries) != len(records):
+            return
         entries.sort(key=lambda entry: entry['time'].timestamp() if entry['time'] else float('inf'))
         deleted = 0
         for entry in entries[:excess]:
@@ -433,6 +489,8 @@ def init_db(db):
                 'UPDATE sms SET expires_at=? WHERE rowid=?',
                 [(sms_expiry(stamp, now), rowid) for rowid, stamp in db.execute('SELECT rowid,stamp FROM sms')],
             )
+        db.execute('CREATE TABLE IF NOT EXISTS delivery_retry (hash TEXT PRIMARY KEY, '
+                   'attempts INTEGER NOT NULL, next_at INTEGER NOT NULL) WITHOUT ROWID')
         db.execute('CREATE INDEX IF NOT EXISTS sms_expiry_index ON sms(expires_at)')
         # The modem may keep returning expired records. Keep only the deduplication hashes.
         db.execute('CREATE TABLE IF NOT EXISTS expired_sms (hash TEXT PRIMARY KEY) WITHOUT ROWID')
@@ -493,18 +551,15 @@ def sms_history(cursor):
     groups = []
     candidates = {}
     for rowid, sender, stamp, ref, total, part, body, done, status in rows:
-        timestamp = parse_sms_time(stamp)
         key = (sender, ref, total)
         group = None
         if ref is not None and total > 1:
             for candidate in reversed(candidates.get(key, [])):
-                other = candidate['timestamp']
-                close = abs((timestamp - other).total_seconds()) <= 600 if timestamp and other else stamp == candidate['stamp']
-                if close and part not in candidate['parts']:
+                if same_window(candidate['stamp'], stamp) and part not in candidate['parts']:
                     group = candidate
                     break
         if group is None:
-            group = {'rowid': rowid, 'sender': sender, 'stamp': stamp, 'timestamp': timestamp,
+            group = {'rowid': rowid, 'sender': sender, 'stamp': stamp,
                      'total': total, 'parts': {}, 'statuses': []}
             groups.append(group)
             if ref is not None and total > 1:
@@ -657,7 +712,7 @@ class HealthTracker:
                 self.alert_sent = True
                 print('WeCom offline alert sent', flush=True)
             except Exception as alert_err:
-                print('Alert send failed:', type(alert_err).__name__, str(alert_err).split('?')[0], flush=True)
+                print('Alert send failed:', type(alert_err).__name__, flush=True)
 
     def record_success(self, cfg, active_port, now=None):
         now = time.monotonic() if now is None else now
@@ -671,41 +726,75 @@ class HealthTracker:
                     self.sender(cfg, msg)
                     print('WeCom recovery notice sent', flush=True)
                 except Exception as alert_err:
-                    print('Recovery notice failed:', type(alert_err).__name__, str(alert_err).split('?')[0], flush=True)
+                    print('Recovery notice failed:', type(alert_err).__name__, flush=True)
         self.first_fail_at = None
         self.last_error = None
         self.last_log_at = 0.0
         self.alert_sent = False
 
 
+def run_cycle(db, cfg, health):
+    read_ok = False
+    try:
+        port = poll(db, cfg)
+    except ModemReadError as exc:
+        health.record_failure(cfg, str(exc))
+    else:
+        health.record_success(cfg, port)
+        read_ok = True
+    # A disconnected modem must not strand a previously collected SMS.
+    forward_pending(db, cfg)
+    if read_ok:
+        try:
+            cleanup_modem(db)
+        except Exception as exc:
+            print('Modem cleanup failed:', type(exc).__name__, flush=True)
+
+
+def load_config():
+    with open(CONFIG, encoding='utf-8') as f:
+        config = json.load(f)
+    if not isinstance(config, dict):
+        raise ValueError('Invalid configuration')
+    for k in ('corp_id', 'corp_secret', 'to_user', 'port'):
+        if not isinstance(config.get(k), str) or not config[k].strip():
+            raise ValueError('Missing setting: ' + k)
+    port = config['port']
+    if port != 'auto' and (not re.fullmatch(r'/dev/[a-zA-Z0-9_./-]+', port) or '..' in port.split('/')):
+        raise ValueError('Invalid serial port')
+    for k, minimum, maximum, default in (
+            ('poll_seconds', 10, 86400, 30), ('alert_after_seconds', 0, 604800, ALERT_AFTER_SECONDS),
+            ('agent_id', 1, 2**53 - 1, None)):
+        value = str(config.get(k, default))
+        if not re.fullmatch(r'[0-9]{1,16}', value) or not minimum <= int(value) <= maximum:
+            raise ValueError('Invalid setting: ' + k)
+        config[k] = int(value)
+    return config
+
+
 def main():
     global cfg
-    os.umask(0o077)
-    with open(CONFIG, encoding='utf-8') as f: cfg = json.load(f)
-    if not all(cfg.get(k) for k in ('port','corp_id','corp_secret','agent_id','to_user')):
-        raise RuntimeError('Configure port and WeCom credentials before starting')
-    db = sqlite3.connect(DB)
-    init_db(db)
-    alert_after = int(cfg.get('alert_after_seconds', ALERT_AFTER_SECONDS))
-    health = HealthTracker(alert_after=alert_after)
-    while True:
-        poll_ok = False
-        try:
-            active_port = poll(db, cfg)
-            health.record_success(cfg, active_port)
-            poll_ok = True
-        except Exception as e:
-            err_text = '%s %s' % (type(e).__name__, str(e).split('?')[0])
-            health.record_failure(cfg, err_text)
-        if poll_ok:
+    cfg = load_config()
+    with closing(sqlite3.connect(DB)) as db:
+        init_db(db)
+        health = HealthTracker(alert_after=cfg['alert_after_seconds'])
+        while True:
             try:
-                cleanup_modem(db)
-            except Exception as e:
-                print('Modem cleanup failed:', type(e).__name__, str(e).split('?')[0], flush=True)
-        time.sleep(max(10, int(cfg.get('poll_seconds',30))))
+                run_cycle(db, cfg, health)
+            except Exception as exc:
+                print('Local processing failed:', type(exc).__name__, flush=True)
+            time.sleep(cfg['poll_seconds'])
+
 
 if __name__ == '__main__':
-    if len(sys.argv) == 5 and sys.argv[1] == 'submit-sms':
+    os.umask(0o077)
+    if sys.argv[1:] == ['check-config']:
+        try:
+            load_config()
+        except (OSError, ValueError):
+            print('请检查串口、企业微信配置和轮询间隔。', file=sys.stderr)
+            sys.exit(1)
+    elif len(sys.argv) == 5 and sys.argv[1] == 'submit-sms':
         try:
             submit_job(*sys.argv[2:])
             print(json.dumps({'status': 'queued'}))

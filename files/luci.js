@@ -12,6 +12,7 @@ return view.extend({
   },
   render: function(config) {
     var fields = {};
+    config = Object.assign({ alert_after_seconds: 300, poll_seconds: 30, port: 'auto' }, config);
     function field(key, label, type, placeholder, explanation) {
       var input = E('input', { 'class': 'cbi-input-text', 'type': type || 'text',
         'value': String(config[key] == null ? '' : config[key]), 'placeholder': placeholder || '' });
@@ -31,26 +32,39 @@ return view.extend({
         return res;
       });
     }
-    var save = E('button', { 'class': 'btn cbi-button cbi-button-action', 'type': 'button',
-      'click': function() {
-        var next = Object.assign({}, config);
-        Object.keys(fields).forEach(function(k) { next[k] = fields[k].value.trim(); });
-        if ((next.port !== 'auto' && !/^\/dev\/[a-zA-Z0-9_./-]+$/.test(next.port)) ||
-            !next.corp_id || !next.corp_secret || !/^\d+$/.test(next.agent_id) || !next.to_user ||
-            !/^\d+$/.test(next.poll_seconds) || Number(next.poll_seconds) < 10) {
-          notify('请填写全部字段：串口须为 auto 或以 /dev/ 开头，AgentId 和轮询间隔须为数字，间隔至少 10 秒。', true);
-          return;
-        }
-        next.poll_seconds = Number(next.poll_seconds);
-        save.disabled = true;
-        fs.write(configPath, JSON.stringify(next, null, 2) + '\n').then(function() {
-          config = next;
-          return run('start');
-        }).then(function() {
-          notify('配置已保存，服务已启动并设置开机启动。请发送新短信测试。', false);
-        }).catch(function(e) { notify('保存或启动失败：' + e.message, true); })
-          .finally(function() { save.disabled = false; });
+    function saveConfig(start) {
+      var next = Object.assign({}, config);
+      Object.keys(fields).forEach(function(k) { next[k] = fields[k].value.trim(); });
+      if ((next.port !== 'auto' && (!/^\/dev\/[a-zA-Z0-9_./-]+$/.test(next.port) ||
+           next.port.split('/').indexOf('..') !== -1)) ||
+          !next.corp_id || !next.corp_secret || !/^\d{1,16}$/.test(next.agent_id) ||
+          !Number.isSafeInteger(Number(next.agent_id)) || Number(next.agent_id) < 1 || !next.to_user) {
+        notify('请检查串口和企业微信配置，AgentId 须为正整数。', true);
+        return;
       }
+      if (!/^\d{1,16}$/.test(next.poll_seconds) || Number(next.poll_seconds) < 10 ||
+          Number(next.poll_seconds) > 86400 || !/^\d{1,16}$/.test(next.alert_after_seconds) ||
+          Number(next.alert_after_seconds) > 604800) {
+        notify('轮询间隔须为 10 至 86400 秒，离线告警延迟须为 0 至 604800 秒。', true);
+        return;
+      }
+      next.poll_seconds = Number(next.poll_seconds);
+      next.alert_after_seconds = Number(next.alert_after_seconds);
+      save.disabled = saveOnly.disabled = stop.disabled = true;
+      fs.write(configPath, JSON.stringify(next, null, 2) + '\n').then(function() {
+        config = next;
+        if (start) return run('start');
+      }).then(function() {
+        notify(start ? '配置已保存，服务已启动并设置开机启动。' :
+          '配置已保存，服务运行状态和开机设置保持不变。转发进程下次启动时读取新配置。', false);
+      }).catch(function(e) { notify('保存或启动失败，' + e.message, true); })
+        .finally(function() { save.disabled = saveOnly.disabled = stop.disabled = false; });
+    }
+    var saveOnly = E('button', { 'class': 'btn cbi-button', 'type': 'button',
+      'click': function() { saveConfig(false); }
+    }, ['仅保存配置']);
+    var save = E('button', { 'class': 'btn cbi-button cbi-button-action', 'type': 'button',
+      'click': function() { saveConfig(true); }
     }, ['保存并启动']);
     var stop = E('button', { 'class': 'btn cbi-button cbi-button-negative', 'type': 'button',
       'click': function() {
@@ -256,12 +270,13 @@ return view.extend({
       E('div', {}, [
         field('port', 'AT 串口', 'text', '/dev/ttyUSB2', '大疆模块的 AT 串口；填写 auto 可自动识别模块热插拔与串口漂移。'),
         field('poll_seconds', '轮询间隔（秒）', 'number', '30', '最短 10 秒。'),
+        field('alert_after_seconds', '离线告警延迟（秒）', 'number', '300', '仅统计模块读取异常。填 0 关闭离线和恢复通知。'),
         field('corp_id', '企业 ID', 'text', '', '企业微信管理后台的企业 ID。'),
         field('corp_secret', '应用 Secret', 'password', '', '自建应用的 Secret；保存在本机配置文件。'),
         field('agent_id', '应用 AgentId', 'text', '', '自建应用的数字 AgentId。'),
         field('to_user', '接收成员 UserID', 'text', '', '多个成员用 | 分隔；@all 会发送给应用可见范围内的所有成员。')
       ]),
-      E('div', { 'class': 'cbi-page-actions' }, [save, ' ', stop, ' ', status])
+      E('div', { 'class': 'cbi-page-actions' }, [saveOnly, ' ', save, ' ', stop, ' ', status])
     ]);
     var sendPanel = E('div', { 'class': 'cbi-section', 'id': 'sms-outgoing', 'role': 'tabpanel' }, [
         E('h3', {}, ['发送短信']),

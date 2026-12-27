@@ -1,6 +1,7 @@
 {
-  "port": "/dev/ttyUSB2",
+  "port": "auto",
   "poll_seconds": 30,
+  "alert_after_seconds": 300,
   "corp_id": "",
   "corp_secret": "",
   "agent_id": "",
